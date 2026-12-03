@@ -30,6 +30,10 @@ def main():
     command.add_argument("--inventory-only", action="store_true", help="write and rank the operation inventory without model calls")
     command.add_argument("--sat-composition", action=argparse.BooleanOptionalAction, default=True,
                          help="check architecture anchors by bounded SAT and refine verified gaps")
+    command.add_argument("--sat-refinement-rounds", type=integer_range(0, 8), default=3,
+                         help="limit SAT-driven refinement rounds. Set 0 to run composition checks only")
+    command.add_argument("--sat-query-timeout", type=integer_range(1, 300), default=60,
+                         help="maximum seconds per Yosys SAT query")
     command.add_argument("--require-complete", action="store_true", help="fail when inventoried effects remain unbound")
     args = parser.parse_args()
     try:

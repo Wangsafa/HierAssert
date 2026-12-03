@@ -14,7 +14,7 @@ from pyslang.ast import Compilation
 from pyslang.syntax import SyntaxTree
 
 from .behavior_contracts import behavior_rows
-from .composition import composition_check, generate_anchors
+from .composition import cited_spec, composition_check, generate_anchors
 from .generate import MODEL, CompletionTruncated, DeepSeek, SCHEMA, extract_spec, plan_contracts, rtl_context, spec_sections
 from .rtl import Design, IDENT, write_json
 from .signal_rank import SignalRanker
@@ -342,6 +342,8 @@ the witness, or encode an example as a rule. If a register updates from a Boolea
 sample each operand separately, for example q == ($past(valid) && $past(ready)).
 Never pass a compound expression to $past. For a missing condition, a separate implication with
 the input condition in the antecedent and the expected sampled effect in the consequent is valid.
+Copy the exact group and source region IDs from this request. If a previous attempt for the
+operation was rejected, address the diagnostic and use the currently ranked target signals.
 Return no candidates if the link cannot be justified.
 """
     try:
@@ -555,7 +557,7 @@ def lint_prototypes(design, directory, paths, lookup, vcs):
 
 def run_composition(model, design, templates, roots, fallback, pages, approved, rankers,
                     bindings, work, data, staged, paths, lookup, accept_replies, args):
-    """Check separate architectural anchors and use abstract gaps for one extra pass."""
+    """Check architectural anchors and refine persistent SAT gaps within a separate budget."""
     active_roots = {group["root"] for template in templates if not template["blocker"] for group in template["groups"]}
     roots = [root for root in roots if root["id"] != fallback and root["id"] in active_roots]
     scopes = {template["id"] for template in templates if not template["blocker"] and bindings[template["id"]]}
@@ -599,67 +601,104 @@ def run_composition(model, design, templates, roots, fallback, pages, approved, 
                 continue
             selected, _ = distinct_assertions([anchor, *(candidate for candidate in children if candidate.root == root)])
             directory = work / "composition" / stage / root
-            result = composition_check(anchor, selected[1:], lookup, bindings, flat, directory)
+            result = composition_check(anchor, selected[1:], lookup, bindings, flat, directory,
+                                       query_timeout=args.sat_query_timeout)
             if directory.is_dir():
                 result["artifacts"] = directory.relative_to(data.parent).as_posix()
             results[root] = result
         return results
 
-    initial = evaluate("initial")
-    jobs = []
-    for root, result in initial.items():
-        if result["status"] != "gap":
-            continue
-        anchor = anchors[root]
-        names = references(anchor.antecedent) | references(anchor.consequent)
-        candidates = []
-        for template in templates:
-            scope = template["id"]
-            if scope not in scopes:
-                continue
-            for group in template["groups"]:
-                if group["root"] != root or not group["targets"]:
-                    continue
-                ranker = rankers[scope]
-                targets = set(group["targets"])
-                focus = ranker.choose(targets, Counter(), args.targets_per_operation)
-                linked = len(names & {name for region in group["regions"] for name in region["writes"] + region["reads"]})
-                if not focus:
-                    continue
-                rank = (linked, scope == anchor.scope, focus[0]["score"])
-                regions = [{**region, "unchecked_targets": sorted(set(region["writes"]) & targets)}
-                           for region in group["regions"]]
-                task = {"id": group["id"], "regions": regions, "targets": sorted(targets), "focus_signals": focus}
-                candidates.append((rank, template, task))
-        child_context = [{"scope": approved[uid]["vc"].scope, **feedback_candidate(asdict(approved[uid]["vc"]))}
-                         for uid in result["children"][:12]]
-        feedback = {"anchor": asdict(anchor), "accepted_children": child_context,
-                    "counterexample": result["counterexample"][:28],
-                    "scope": "abstract sampled histories, which may be unreachable in RTL"}
-        # Limit the extra effort per L0 goal while allowing local and cross-module repairs.
-        for _, template, task in sorted(candidates, key=lambda row: row[0], reverse=True)[:3]:
-            cited = re.findall(r"\\bp\\d+\\b", root_by_id[root]["evidence"].lower())
-            spec = "\\n\\n".join(f"[{name}]\\n{pages[name]}" for name in dict.fromkeys(cited) if name in pages)
-            jobs.append((template, task, root_by_id[root], spec, feedback))
-
-    print(f"SAT composition: {len(anchors)} checked anchors, {len(jobs)} refinement batches", flush=True)
     before = set(approved)
+    initial = evaluate("initial")
     final = initial.copy()
-    if jobs:
+    attempts = defaultdict(list)
+    focus_attempts = defaultdict(Counter)
+    refinement_rounds = []
+    stop_reason = "round_limit" if args.sat_refinement_rounds else "refinement_disabled"
+    print(f"SAT composition: {len(anchors)} checked anchors", flush=True)
+    for number in range(1, args.sat_refinement_rounds + 1):
+        jobs = []
+        for root, result in final.items():
+            if result["status"] != "gap":
+                continue
+            anchor = anchors[root]
+            names = references(anchor.antecedent) | references(anchor.consequent)
+            candidates = []
+            for template in templates:
+                scope = template["id"]
+                if scope not in scopes:
+                    continue
+                for group in template["groups"]:
+                    if group["root"] != root or not group["targets"]:
+                        continue
+                    key = (root, scope, group["id"])
+                    if len(attempts.get(key, ())) >= 2:
+                        continue
+                    targets = set(group["targets"])
+                    focus = rankers[scope].choose(targets, focus_attempts[key], args.targets_per_operation)
+                    if not focus:
+                        continue
+                    linked = len(names & {name for region in group["regions"]
+                                          for name in region["writes"] + region["reads"]})
+                    rank = (-len(attempts.get(key, ())), linked, scope == anchor.scope, focus[0]["score"])
+                    regions = [{**region, "unchecked_targets": sorted(set(region["writes"]) & targets)}
+                               for region in group["regions"]]
+                    task = {"id": group["id"], "regions": regions, "targets": sorted(targets), "focus_signals": focus}
+                    candidates.append((rank, key, template, task))
+
+            child_context = [{"scope": approved[uid]["vc"].scope, **feedback_candidate(asdict(approved[uid]["vc"]))}
+                             for uid in result["children"][:12]]
+            feedback = {"anchor": asdict(anchor), "accepted_children": child_context,
+                        "counterexample": result["counterexample"][:28],
+                        "scope": "abstract sampled histories, which may be unreachable in RTL"}
+            spec = cited_spec(root_by_id[root], pages)[:16000]
+            for _, key, template, task in sorted(candidates, key=lambda row: row[0], reverse=True)[:3]:
+                focus_attempts[key].update(row["signal"] for row in task["focus_signals"])
+                jobs.append((key, template, task, root_by_id[root], spec,
+                             {**feedback, "previous_attempts": list(attempts.get(key, ()))}))
+
+        if not jobs:
+            stop_reason = "operations_exhausted" if any(row["status"] == "gap" for row in final.values()) else "no_sat_gaps"
+            break
+
+        print(f"SAT refinement round {number}: {len(jobs)} operation batches", flush=True)
+        generation_round = args.rounds + number
+
         def request(job):
-            template, task, root, spec, feedback = job
+            _, template, task, root, spec, feedback = job
             code = design.modules[template["source"]][2]
-            return propose(model, template, [task], root, spec[:16000], code, args.rounds + 1, feedback)
+            return propose(model, template, [task], root, spec, code, generation_round, feedback)
+
         with ThreadPoolExecutor(max_workers=min(args.workers, len(jobs))) as pool:
             replies = list(pool.map(request, jobs))
-        accept_replies(replies, args.rounds + 1, "composition_refinement")
-        final.update(evaluate("refined", {root["id"] for _, _, root, _, _ in jobs}))
+        previous = set(approved)
+        accept_replies(replies, generation_round, "composition_refinement")
+        new_ids = set(approved) - previous
+        for job, (found, rejected) in zip(jobs, replies):
+            key, _, task, _, _, _ = job
+            attempts[key].append({"round": number, "focus_signals": [row["signal"] for row in task["focus_signals"]],
+                                  "new_candidates": [vc.id for vc, *_ in found if vc.id in new_ids],
+                                  "rejection_reasons": [feedback_reason(row) for row in rejected[:4]]})
+        affected_roots = {approved[uid]["vc"].root for uid in new_ids}
+        if affected_roots:
+            final.update(evaluate(f"refined_{number}", affected_roots))
+        remaining = sorted(root for root, row in final.items() if row["status"] == "gap")
+        refinement_rounds.append({"round": number, "requests": len(jobs), "accepted_prototypes": len(new_ids),
+                                  "rechecked_roots": sorted(affected_roots), "remaining_gaps": remaining})
+        if not remaining:
+            stop_reason = "no_sat_gaps"
+            break
+
     added = sorted(set(approved) - before)
     summary = {"valid_anchors": len(anchors), "initial": dict(Counter(row["status"] for row in initial.values())),
                "final": dict(Counter(row["status"] for row in final.values())),
-               "refinement_requests": len(jobs), "accepted_refinement_prototypes": len(added)}
+               "refinement_requests": sum(row["requests"] for row in refinement_rounds),
+               "accepted_refinement_prototypes": len(added), "refinement_rounds": len(refinement_rounds),
+               "refinement_stop_reason": stop_reason}
     write_json(data / "composition.json", {"summary": summary, "before": initial, "after": final,
-                                          "new_candidate_ids": added,
+                                          "new_candidate_ids": added, "refinement_rounds": refinement_rounds,
+                                          "operation_attempts": [{"root": key[0], "scope": key[1], "group": key[2],
+                                                                  "attempts": rows} for key, rows in attempts.items()],
                                           "scope": "abstract composition, independent of JasperGold proof on original RTL"})
     return summary
 

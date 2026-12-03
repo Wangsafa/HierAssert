@@ -2,9 +2,12 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import json
 import re
 import subprocess
+
+from pyslang.syntax import SyntaxTree
 
 from .generate import SCHEMA, CompletionTruncated
 from .rtl import run_yosys
@@ -44,10 +47,58 @@ def signal_net(template, instance, nets, name):
 
 
 def contract_names(vc, template):
-    names = references(vc.antecedent) | references(vc.consequent)
+    names = references(yosys_expression(vc.antecedent)) | references(yosys_expression(vc.consequent))
     if vc.reset == "disable":
-        names |= references(template["sampling"][2])
+        names |= references(yosys_expression(template["sampling"][2]))
     return names
+
+
+def cited_spec(root, pages):
+    cited = re.findall(r"\bp\d+\b", root["evidence"].lower())
+    return "\n\n".join(f"[{page}]\n{pages[page]}" for page in dict.fromkeys(cited) if page in pages)
+
+
+@lru_cache(maxsize=4096)
+def yosys_expression(text):
+    """Lower SV logical implication and equivalence using Slang's precedence."""
+    if "->" not in text:
+        return text
+    prefix = "module expr; wire result = "
+    tree = SyntaxTree.fromText(prefix + text + "; endmodule")
+    if any(diagnostic.isError() for diagnostic in tree.diagnostics):
+        raise UnsupportedContract(f"Invalid SAT expression {text!r}")
+
+    encoded = text.encode("utf-8")
+    offset = len(prefix)
+    operators = []
+
+    def span(node):
+        locations = node.sourceRange
+        return locations.start.offset - offset, locations.end.offset - offset
+
+    def visit(node):
+        kind = node.kind.name
+        if kind in {"LogicalImplicationExpression", "LogicalEquivalenceExpression"}:
+            operators.append((*span(node), kind, span(node.left), span(node.right)))
+
+    tree.root.visit(visit)
+    operators.sort(key=lambda item: (item[0], -item[1]))
+
+    def lower(start, end):
+        parts = []
+        for left, right, kind, lhs, rhs in operators:
+            if start <= left < right <= end:
+                parts.append(encoded[start:left].decode("utf-8"))
+                first, second = lower(*lhs), lower(*rhs)
+                if kind == "LogicalImplicationExpression":
+                    parts.append(f"(!({first}) || ({second}))")
+                else:
+                    parts.append(f"((!({first})) == (!({second})))")
+                start = right
+        parts.append(encoded[start:end].decode("utf-8"))
+        return "".join(parts)
+
+    return lower(0, len(encoded))
 
 
 class Abstraction:
@@ -77,6 +128,7 @@ class Abstraction:
 
     def expression(self, text, sample, contract):
         template, instance = contract
+        text = yosys_expression(text)
         names = references(text)
         parts = []
         for token in self.tokens.finditer(text):
@@ -121,7 +173,7 @@ class Abstraction:
         ])
 
 
-def composition_check(anchor, children, templates, bindings, nets, directory, *, limit=64):
+def composition_check(anchor, children, templates, bindings, nets, directory, *, limit=64, query_timeout=60):
     record = {"anchor": anchor.id, "basis": "bounded two-state entailment over free samples and flat-net aliases"}
     parent = templates[anchor.scope], bindings[anchor.scope][0]
     eligible = []
@@ -173,20 +225,26 @@ def composition_check(anchor, children, templates, bindings, nets, directory, *,
             requirements.append(f"(!({a}) || ({b}))")
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "abstraction.sv").write_text(abstraction.render(requirements, trigger, effect), encoding="utf-8")
-    record["samples"] = last + 1
+    record.update(samples=last + 1, query_timeout_seconds=query_timeout)
     for name in ("gap.json", "live.json", "intrinsic_gap.json"):
         (directory / name).unlink(missing_ok=True)
     script = (
-        "read_verilog -sv -noautowire abstraction.sv\nhierarchy -check -top abstraction\nproc\nopt_clean\n"
-        "sat -prove anchor_ok 1 -show anchor_ok -dump_json intrinsic_gap.json\n"
-        "sat -prove entails 1 -show-outputs -dump_json gap.json\n"
-        "sat -set live 1 -show-outputs -dump_json live.json\n"
+        "read_verilog -sv -noautowire abstraction.sv\nhierarchy -check -top abstraction\n"
+        "proc\nopt_expr -keepdc\nopt_merge\nopt_clean\n"
+        f"log HA_SAT_QUERY_entailment\nsat -timeout {query_timeout} -prove entails 1 -show-outputs -dump_json gap.json\n"
+        f"log HA_SAT_QUERY_intrinsic\nsat -timeout {query_timeout} -prove anchor_ok 1 -show anchor_ok -dump_json intrinsic_gap.json\n"
+        f"log HA_SAT_QUERY_liveness\nsat -timeout {query_timeout} -set live 1 -show live -dump_json live.json\n"
     )
     try:
-        run_yosys(directory, script, timeout=30)
+        run_yosys(directory, script, timeout=3 * query_timeout + 30)
         log = (directory / "yosys.log").read_text(encoding="utf-8")
-        gap, live = directory / "gap.json", directory / "live.json"
-        if gap.is_file() and "model found: FAIL" in log:
+        chunks = re.split(r"(?m)^HA_SAT_QUERY_(\w+)$", log)
+        queries = dict(zip(chunks[1::2], chunks[2::2]))
+        entailment = queries.get("entailment", "")
+        intrinsic = queries.get("intrinsic", "")
+        liveness = queries.get("liveness", "")
+        gap = directory / "gap.json"
+        if gap.is_file() and "model found: FAIL" in entailment:
             payload = json.loads(gap.read_text(encoding="utf-8"))
             witness = []
             for signal in payload.get("signal", []):
@@ -197,15 +255,25 @@ def composition_check(anchor, children, templates, bindings, nets, directory, *,
                                     "wave": signal.get("wave"), "data": signal.get("data")})
             return {**record, "status": "gap", "counterexample": witness,
                     "witness_file": gap.name}
-        if "no model found: SUCCESS" in log:
-            if not (directory / "intrinsic_gap.json").is_file():
+        if "no model found: SUCCESS" in entailment:
+            if "no model found: SUCCESS" in intrinsic:
                 return {**record, "status": "structurally_implied"}
-            if live.is_file() and "SAT solving finished - model found" in log:
-                return {**record, "status": "entailed"}
-            if "SAT solving finished - no model found" in log:
-                return {**record, "status": "untriggerable"}
+            if "model found: FAIL" in intrinsic:
+                if "SAT solving finished - model found" in liveness:
+                    return {**record, "status": "entailed"}
+                if "SAT solving finished - no model found" in liveness:
+                    return {**record, "status": "untriggerable"}
+        timed_out = [name for name, output in queries.items() if "timeout" in output.lower()]
+        if timed_out:
+            return {**record, "status": "timeout", "queries_timed_out": timed_out}
         return {**record, "status": "unknown", "diagnostic": "Unrecognized result in yosys.log"}
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        output = error.output or b""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        (directory / "yosys.log").write_text(output, encoding="utf-8")
+        return {**record, "status": "timeout", "diagnostic": str(error)}
+    except (OSError, ValueError) as error:
         return {**record, "status": "tool_error", "diagnostic": str(error)}
 
 
@@ -220,8 +288,7 @@ def generate_anchors(model, roots, templates, pages, *, top, scopes, validate, w
                       if view["source"] in scope_names and key in scopes}
         if not interfaces:
             return root["id"], None, {"status": "no_interface"}
-        cited = re.findall(r"\bp\d+\b", root["evidence"].lower())
-        evidence = "\n\n".join(f"[{page}]\n{pages[page]}" for page in dict.fromkeys(cited) if page in pages)
+        evidence = cited_spec(root, pages)
         if not evidence:
             return root["id"], None, {"status": "no_cited_spec"}
         label = "composition_anchor_" + root["id"]
