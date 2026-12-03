@@ -1,0 +1,8 @@
+{
+  "top": "counter_top",
+  "rtl": "rtl",
+  "rtl_files": ["counter_top.v"],
+  "spec": "SPEC.md",
+  "clock": {"counter_top": "clk", "step_counter": "clk"},
+  "reset": {"counter_top": "!rst_n", "step_counter": "!rst_n"}
+}

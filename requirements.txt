@@ -1,0 +1,3 @@
+pyslang>=12,<13
+yowasp-yosys>=0.59,<1
+
