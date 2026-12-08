@@ -1,6 +1,6 @@
 # HierAssert
 
-HierAssert generates SystemVerilog Assertions (SVA) for synthesizable RTL. It builds a hierarchy of system goals (L0), module responsibilities (L1), functional operations (L2), and case branches (L3) from the specification and elaborated RTL. It ranks signals by their structural role and uses DeepSeek Flash (`deepseek-flash`) to propose checks for each operation. Additional rounds target effects that still lack checks. General RTL analysis also extracts reset and priority checks.
+HierAssert is a hierarchical constraint construction framework for LLM-assisted RTL assertion generation. It decomposes architectural requirements into functional responsibilities and fine-grained behavioral constraints through SPEC-grounded decomposition and implementation-aware construction. SAT-based contract composition and counterexample-guided refinement further identify constraint gaps and improve collective completeness. 
 
 ## Quick start
 
