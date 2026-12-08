@@ -27,8 +27,6 @@ Use the [example case](examples/counter/case.json) as a template. Set `top` to t
 
 `--rounds` limits the number of generation rounds. `--workers` controls model concurrency and `--batch-size` limits the number of operations per request. Use `python -m hierassert generate --help` for the full list of options.
 
-`--inventory-only` elaborates the RTL and ranks targets without a model call. Check `details/inventory.json` and `details/coverage.json` for unsupported scopes, such as a module with multiple local clock domains. By default, `assertion_instance_mode` uses representatives if at least 64 repeated combinational instances can be omitted. Set it to `"all"` in the case file for per-instance export.
-
 ## Outputs
 
 | Path | Contents |
